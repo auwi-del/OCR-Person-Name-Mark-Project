@@ -71,7 +71,7 @@ import argparse
 import numpy as np
 from PIL import Image
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Tuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 

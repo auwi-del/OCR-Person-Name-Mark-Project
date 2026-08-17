@@ -158,23 +158,73 @@ def extract_zip(docx_path: str, output_dir: str) -> Tuple[int, List[str]]:
     return len(extracted), extracted
 
 
+# OLE2复合文档魔数（d0cf11e0a1b11ae1）
+OLE2_MAGIC = b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'
+# ZIP魔数（PK\x03\x04）
+ZIP_MAGIC = b'PK\x03\x04'
+
+
+def detect_format(doc_path: str) -> str:
+    """通过文件头魔数检测文档真实格式（更可靠）
+    
+    注意：zipfile.is_zipfile() 和 olefile.isOleFile() 对某些文件会误判，
+    例如OLE2文件内部可能嵌入ZIP结构导致两个都返回True。
+    直接读取文件头魔数判断最可靠。
+    """
+    try:
+        with open(doc_path, 'rb') as f:
+            head = f.read(8)
+        if head.startswith(OLE2_MAGIC):
+            return 'ole2'
+        if head.startswith(ZIP_MAGIC):
+            return 'zip'
+    except:
+        pass
+    # 魔数无法判断时，用扩展名兜底
+    return 'ole2' if Path(doc_path).suffix.lower() == '.doc' else 'zip'
+
+
 def extract_word_images(doc_path: str, output_dir: str) -> Tuple[int, List[str]]:
-    """智能提取Word文档图片（自动识别格式）"""
-    try:
-        # 尝试作为ZIP格式（.docx）
-        if zipfile.is_zipfile(doc_path):
-            return extract_zip(doc_path, output_dir)
-    except:
-        pass
+    """智能提取Word文档图片（自动识别格式）
     
-    try:
-        # 尝试作为OLE2格式（.doc）
-        if olefile.isOleFile(doc_path):
-            return extract_ole2(doc_path, output_dir)
-    except:
-        pass
+    优先通过文件头魔数判断格式：
+    - d0cf11e0... → OLE2格式（.doc）→ extract_ole2
+    - PK\x03\x04   → ZIP格式（.docx）→ extract_zip
     
-    return 0, []
+    如果首选方式提取到0张图片，会自动回退尝试另一种方式，
+    避免误判导致漏提图片。
+    """
+    fmt = detect_format(doc_path)
+    
+    if fmt == 'ole2':
+        # 首选OLE2提取
+        count, paths = extract_ole2(doc_path, output_dir)
+        if count > 0:
+            return count, paths
+        # 回退：尝试ZIP格式（某些OLE2文件可能同时是合法ZIP）
+        try:
+            count, paths = extract_zip(doc_path, output_dir)
+            if count > 0:
+                return count, paths
+        except:
+            pass
+        return 0, []
+    else:
+        # 首选ZIP提取
+        try:
+            count, paths = extract_zip(doc_path, output_dir)
+            if count > 0:
+                return count, paths
+        except:
+            pass
+        # 回退：尝试OLE2格式（某些.docx实际是OLE2）
+        try:
+            count, paths = extract_ole2(doc_path, output_dir)
+            if count > 0:
+                return count, paths
+        except:
+            pass
+        return 0, []
 
 
 # ========== 批量处理函数 ==========
