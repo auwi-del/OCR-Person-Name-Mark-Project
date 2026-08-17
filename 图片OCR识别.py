@@ -8,6 +8,7 @@
 【功能说明】
     智能识别目录中所有图片的文字内容，支持多种图片格式。
     使用RapidOCR-OpenVINO引擎，支持多进程并行处理。
+    识别结果存储于SQLite数据库（支持断点续传、增量写入、条件查询）。
 
 【使用方法】
     python 图片OCR识别.py <路径> [选项]
@@ -19,6 +20,7 @@
     --no-subdir         : 不递归子目录
     --batch             : 每批处理数量（默认：50）
     --resume            : 从上次中断处继续
+    --export-json       : 完成后导出结果到JSON文件（可选，默认:all_results.json）
 
 【示例】
     # 识别单张图片
@@ -30,34 +32,34 @@
     # 指定输出目录和进程数
     python 图片OCR识别.py ./图片目录 -o ./结果 -w 8
 
+    # 断点续传
+    python 图片OCR识别.py ./图片目录 -o ./结果 --resume
+
+    # 完成后导出JSON（兼容旧版）
+    python 图片OCR识别.py ./图片目录 -o ./结果 --export-json
+
 【输出文件】
     ocr结果/
-    ├── all_results.json    # 所有识别结果
-    └── _progress.json      # 进度文件（用于断点续传）
+    ├── ocr_results.db       # SQLite数据库（识别结果主存储）
+    └── all_results.json     # 可选导出的JSON（--export-json时生成）
 
-【JSON格式】
-    {
-        "summary": {
-            "total": 100,
-            "completed": 100,
-            "total_boxes": 1500,
-            "elapsed": 123.45
-        },
-        "results": [
-            {
-                "file": "图片1.png",
-                "nboxes": 15,
-                "elapsed_ms": 123.45,
-                "texts": [
-                    {"text": "识别的文本", "confidence": 0.9876}
-                ]
-            }
-        ]
-    }
+【数据库结构】
+    ocr_results (
+        id, file, path, success, nboxes, elapsed_ms, texts_json, error, processed_at
+    )
+    - file 为唯一键，INSERT OR REPLACE 幂等写入，天然支持断点续传
+    - 每批只增量写入本批数据，避免全量重写的 O(n²) 问题
+
+【查询/统计/导出】
+    使用配套工具 OCR数据库工具.py：
+    python OCR数据库工具.py stats  ocr结果/ocr_results.db
+    python OCR数据库工具.py query  ocr结果/ocr_results.db --failed
+    python OCR数据库工具.py export ocr结果/ocr_results.db -o 结果.json
 
 【依赖库】
     - rapidocr_openvino: pip install rapidocr-openvino
     - numpy, Pillow: pip install numpy Pillow
+    - sqlite3: Python 内置
 
 ================================================================================
 """
@@ -65,7 +67,6 @@
 import os
 import sys
 import time
-import json
 import glob
 import argparse
 import numpy as np
@@ -73,6 +74,10 @@ from PIL import Image
 from pathlib import Path
 from typing import List, Dict, Any, Tuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
+
+# 导入数据库工具模块（低耦合：OCR脚本只负责识别，存储交给数据库模块）
+import OCR数据库工具 as db
+from OCR数据库工具 import get_connection, init_db, upsert_results, get_done_files
 
 
 # ========== OCR处理函数 ==========
@@ -144,21 +149,12 @@ def find_image_files(path: str, recursive: bool = True) -> List[str]:
     return sorted(set(files))
 
 
-def load_progress(progress_file: str) -> Dict:
-    """加载进度文件"""
-    if os.path.exists(progress_file):
-        try:
-            with open(progress_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except:
-            pass
-    return {'completed': [], 'results': []}
+# ========== 进度统计函数 ==========
 
-
-def save_progress(progress_file: str, data: Dict):
-    """保存进度文件"""
-    with open(progress_file, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+def get_db_stats(conn) -> Dict[str, Any]:
+    """汇总统计（成功/失败/文本框/耗时）"""
+    stats = db.get_stats(conn)
+    return stats
 
 
 def main():
@@ -170,6 +166,7 @@ def main():
   python 图片OCR识别.py 图片.png
   python 图片OCR识别.py ./图片目录
   python 图片OCR识别.py ./图片目录 -o ./结果 -w 8
+  python 图片OCR识别.py ./图片目录 -o ./结果 --resume --export-json
         """
     )
     parser.add_argument('path', help='图片路径或目录路径')
@@ -178,6 +175,7 @@ def main():
     parser.add_argument('--no-subdir', action='store_true', help='不递归子目录')
     parser.add_argument('--batch', type=int, default=50, help='每批处理数量（默认：50）')
     parser.add_argument('--resume', action='store_true', help='从上次中断处继续')
+    parser.add_argument('--export-json', action='store_true', help='完成后导出结果到JSON文件')
     
     args = parser.parse_args()
     
@@ -195,21 +193,28 @@ def main():
     print(f"输出目录: {args.output}")
     print(f"进程数: {args.workers}")
     
-    # 加载进度
-    progress_file = os.path.join(args.output, '_progress.json')
-    results_file = os.path.join(args.output, 'all_results.json')
+    # 打开数据库（自动初始化表结构）
+    db_path = os.path.join(args.output, 'ocr_results.db')
+    conn = get_connection(db_path)
+    init_db(conn)
     
+    # 断点续传：跳过已处理的文件
     if args.resume:
-        progress = load_progress(progress_file)
-        done_files = set(progress['completed'])
-        all_results = progress['results']
+        done_files = get_done_files(conn)   # 全部（含失败的）都算已处理
         files = [f for f in files if os.path.basename(f) not in done_files]
-        print(f"断点续传: 已完成 {len(done_files)} 张，剩余 {len(files)} 张")
+        print(f"断点续传: 已有 {len(done_files)} 张在数据库中，剩余 {len(files)} 张")
     else:
-        all_results = []
+        print(f"数据库: {db_path}")
     
     if not files:
         print("所有图片已处理完成！")
+        stats = get_db_stats(conn)
+        # 可选：导出JSON
+        if args.export_json:
+            json_out = os.path.join(args.output, 'all_results.json')
+            db.export_json(conn, json_out, pretty=True)
+            print(f"已导出JSON: {json_out}")
+        conn.close()
         sys.exit(0)
     
     print()
@@ -251,14 +256,9 @@ def main():
         batch_elapsed = time.perf_counter() - batch_start
         total_time += batch_elapsed
         total_images += len(batch)
-        all_results.extend(batch_results)
         
-        # 保存进度
-        progress = {
-            'completed': [r['file'] for r in all_results if r['success']],
-            'results': all_results
-        }
-        save_progress(progress_file, progress)
+        # 增量写入数据库（幂等，支持断点续传）
+        upsert_results(conn, batch_results)
         
         # 打印批次统计
         avg_ms = (total_time * 1000) / total_images if total_images > 0 else 0
@@ -270,32 +270,27 @@ def main():
               f"平均 {avg_ms:.0f}ms/张 | "
               f"剩余 ~{est_remaining:.0f}s\n")
     
-    # 保存最终结果
-    final_results = {
-        'summary': {
-            'total_images': total_images,
-            'success': success_count,
-            'error': error_count,
-            'total_boxes': total_boxes,
-            'total_time_s': round(total_time, 2),
-            'avg_ms_per_image': round(total_time * 1000 / total_images, 1) if total_images > 0 else 0
-        },
-        'results': all_results
-    }
+    # 汇总统计
+    stats = get_db_stats(conn)
     
-    with open(results_file, 'w', encoding='utf-8') as f:
-        json.dump(final_results, f, ensure_ascii=False, indent=2)
+    # 可选：导出JSON（兼容旧版all_results.json）
+    if args.export_json:
+        json_out = os.path.join(args.output, 'all_results.json')
+        db.export_json(conn, json_out, pretty=True)
+        print(f"已导出JSON: {json_out}")
+    
+    conn.close()
     
     # 打印汇总
     print("=" * 60)
     print(f"处理完成！")
-    print(f"  成功: {success_count} 张图片")
-    print(f"  失败: {error_count} 张图片")
-    print(f"  识别: {total_boxes} 个文本框")
+    print(f"  成功: {stats['success']} 张图片")
+    print(f"  失败: {stats['failed']} 张图片")
+    print(f"  识别: {stats['total_boxes']} 个文本框")
     print(f"  耗时: {total_time:.2f} 秒")
     if total_images > 0:
         print(f"  速度: {total_images/total_time:.1f} 张/秒")
-    print(f"  结果: {results_file}")
+    print(f"  数据库: {db_path}")
     print("=" * 60)
 
 
