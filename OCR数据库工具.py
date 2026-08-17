@@ -135,7 +135,76 @@ def init_db(conn: sqlite3.Connection) -> bool:
     conn.execute('CREATE INDEX IF NOT EXISTS idx_results_task ON ocr_results(task_id)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_results_source ON ocr_results(source)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_results_success ON ocr_results(success)')
-    
+
+    # ===== 新增：图片资产管理表（v3） =====
+    # documents: 每个被提取的Word文档一行（写回前靠 file_hash 校验文档未被改动）
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS documents (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_path         TEXT NOT NULL UNIQUE,
+            file_hash        TEXT,
+            file_size        INTEGER,
+            file_mtime       REAL,
+            format           TEXT DEFAULT '',
+            stream_len       INTEGER,
+            image_count      INTEGER DEFAULT 0,
+            extract_version  TEXT DEFAULT '',
+            last_extracted_at TEXT
+        )
+    ''')
+
+    # doc_images: 每张被提取的图片一行（原生登记 UID/字节区间/内容hash/尺寸）
+    # 唯一键 (doc_id, uid, data_start, data_end)：同一UID被多次引用的文档逐实例登记
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS doc_images (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id          INTEGER NOT NULL,
+            uid             TEXT,
+            content_hash    TEXT NOT NULL,
+            rel_path        TEXT,
+            ext             TEXT DEFAULT '',
+            data_start      INTEGER,
+            data_end        INTEGER,
+            size_bytes      INTEGER,
+            width           INTEGER,
+            height          INTEGER,
+            seq_in_doc      INTEGER,
+            ref_count       INTEGER DEFAULT 1,
+            extract_version TEXT DEFAULT '',
+            status          TEXT DEFAULT 'active',
+            extracted_at    TEXT DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (doc_id) REFERENCES documents(id) ON DELETE CASCADE,
+            UNIQUE(doc_id, uid, data_start, data_end)
+        )
+    ''')
+
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_docimages_doc ON doc_images(doc_id)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_docimages_hash ON doc_images(content_hash)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_docimages_uid ON doc_images(uid)')
+
+    # mosaic_ops: 打码/写回审计表（原hash→新hash，可回滚可追溯）
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS mosaic_ops (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id         INTEGER,
+            image_id       INTEGER,
+            ocr_result_id  INTEGER,
+            region_json    TEXT,
+            name_text      TEXT,
+            orig_hash      TEXT,
+            new_hash       TEXT,
+            orig_size      INTEGER,
+            new_size       INTEGER,
+            status         TEXT DEFAULT 'done',
+            created_at     TEXT DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (doc_id) REFERENCES documents(id),
+            FOREIGN KEY (image_id) REFERENCES doc_images(id)
+        )
+    ''')
+
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_mosaic_image ON mosaic_ops(image_id)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_mosaic_doc ON mosaic_ops(doc_id)')
+
     conn.execute('''
         CREATE TABLE IF NOT EXISTS ocr_texts (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -150,7 +219,9 @@ def init_db(conn: sqlite3.Connection) -> bool:
     ''')
     
     conn.execute('CREATE INDEX IF NOT EXISTS idx_texts_result ON ocr_texts(result_id)')
-    
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_docimages_doc ON doc_images(doc_id)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_docimages_hash ON doc_images(content_hash)')
+
     # FTS5 全文检索表（trigram 支持中文子串匹配）
     try:
         conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS ocr_texts_fts USING fts5(text, tokenize='trigram')")
