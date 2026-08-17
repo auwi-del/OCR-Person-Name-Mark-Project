@@ -2,7 +2,9 @@
 北京市顺义区医院2020年度信息化建设提升项目验收材料word版 2/
 北京市顺义区医院图片/
 
-# 提取的图片目录
+# 提取的图片和OCR结果
+word图片/
+ocr结果/
 extracted_images*/
 ocr_output*/
 
@@ -10,15 +12,18 @@ ocr_output*/
 __pycache__/
 *.pyc
 *.pyo
+*.pyd
 
 # 测试输出
 test_*/
 bench_output/
 test_large_docs/
 
-# 性能报告
+# 性能报告和进度文件
 *.json
 !ocr_gpu_config.yaml
+_progress.json
+all_results.json
 
 # IDE配置
 .vscode/
@@ -27,3 +32,4 @@ test_large_docs/
 # 系统文件
 .DS_Store
 Thumbs.db
+desktop.ini

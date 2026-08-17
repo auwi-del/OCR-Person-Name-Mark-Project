@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+================================================================================
+                        Word文档图片提取器（智能版）
+================================================================================
+
+【功能说明】
+    智能提取目录中所有Word文档的图片，支持.doc和.docx格式。
+    自动识别文档格式（OLE2/ZIP），递归处理子目录。
+
+【使用方法】
+    python Word图片提取.py <路径> [选项]
+
+【参数说明】
+    <路径>              : Word文档路径或包含Word文档的目录（必需）
+    -o, --output        : 输出根目录（默认：./word图片）
+    -w, --workers       : 并行线程数（默认：4）
+    --no-subdir         : 不递归子目录
+    --flat              : 所有图片放在同一目录（不按文档分组）
+
+【示例】
+    # 提取单个文档
+    python Word图片提取.py 报告.docx
+    
+    # 提取整个目录（递归子目录）
+    python Word图片提取.py ./文档目录
+    
+    # 指定输出目录和线程数
+    python Word图片提取.py ./文档目录 -o ./输出 -w 8
+
+【输出结构】
+    word图片/
+    ├── 报告1/
+    │   ├── 报告1_img0000.png
+    │   └── 报告1_img0001.jpg
+    └── 子目录/报告2/
+        └── 报告2_img0000.png
+
+【依赖库】
+    - olefile: pip install olefile
+
+================================================================================
+"""
+
+import os
+import sys
+import time
+import zipfile
+import olefile
+import struct
+import argparse
+from pathlib import Path
+from typing import List, Tuple, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+
+# ========== 核心提取函数 ==========
+
+def find_png_boundary(data: bytes, offset: int) -> Optional[int]:
+    """解析PNG块结构，返回IEND后的位置"""
+    pos = offset + 8
+    while pos + 8 <= len(data):
+        length = struct.unpack('>I', data[pos:pos+4])[0]
+        chunk_type = data[pos+4:pos+8]
+        end = pos + 12 + length
+        if end > len(data):
+            return None
+        if chunk_type == b'IEND':
+            return end
+        pos = end
+    return None
+
+
+def find_jpeg_boundary(data: bytes, offset: int) -> Optional[int]:
+    """解析JPEG标记结构，返回EOI后的位置"""
+    pos = offset + 2
+    while pos < len(data) - 1:
+        if data[pos] != 0xFF:
+            pos += 1
+            continue
+        marker = data[pos+1]
+        if marker == 0xD9:
+            return pos + 2
+        if marker == 0x00 or (0xD0 <= marker <= 0xD7):
+            pos += 2
+            continue
+        if marker == 0xFF:
+            pos += 1
+            continue
+        if pos + 4 > len(data):
+            return None
+        length = struct.unpack('>H', data[pos+2:pos+4])[0]
+        pos += 2 + length
+    return None
+
+
+def extract_ole2(doc_path: str, output_dir: str) -> Tuple[int, List[str]]:
+    """从OLE2格式的.doc文件提取图片"""
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    doc_name = Path(doc_path).stem
+    
+    ole = olefile.OleFileIO(doc_path)
+    data = ole.openstream('Data').read()
+    ole.close()
+    
+    images = []
+    
+    # 扫描PNG
+    idx = 0
+    while True:
+        idx = data.find(b'\x89PNG\r\n\x1a\n', idx)
+        if idx == -1:
+            break
+        end = find_png_boundary(data, idx)
+        if end:
+            images.append((idx, end, 'png'))
+        idx += 1
+    
+    # 扫描JPEG
+    idx = 0
+    while True:
+        idx = data.find(b'\xff\xd8\xff', idx)
+        if idx == -1:
+            break
+        end = find_jpeg_boundary(data, idx)
+        if end:
+            images.append((idx, end, 'jpg'))
+        idx += 1
+    
+    images.sort()
+    
+    extracted = []
+    for i, (start, end, ext) in enumerate(images):
+        out_file = Path(output_dir) / f"{doc_name}_img{i:04d}.{ext}"
+        out_file.write_bytes(data[start:end])
+        extracted.append(str(out_file))
+    
+    return len(extracted), extracted
+
+
+def extract_zip(docx_path: str, output_dir: str) -> Tuple[int, List[str]]:
+    """从ZIP格式的.docx文件提取图片"""
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    doc_name = Path(docx_path).stem
+    
+    extracted = []
+    with zipfile.ZipFile(docx_path, 'r') as zf:
+        for info in zf.filelist:
+            if info.filename.startswith('word/media/'):
+                fname = info.filename.split('/')[-1]
+                if fname:
+                    out_path = Path(output_dir) / f"{doc_name}_{fname}"
+                    with zf.open(info) as src, open(out_path, 'wb') as dst:
+                        dst.write(src.read())
+                    extracted.append(str(out_path))
+    
+    return len(extracted), extracted
+
+
+def extract_word_images(doc_path: str, output_dir: str) -> Tuple[int, List[str]]:
+    """智能提取Word文档图片（自动识别格式）"""
+    try:
+        # 尝试作为ZIP格式（.docx）
+        if zipfile.is_zipfile(doc_path):
+            return extract_zip(doc_path, output_dir)
+    except:
+        pass
+    
+    try:
+        # 尝试作为OLE2格式（.doc）
+        if olefile.isOleFile(doc_path):
+            return extract_ole2(doc_path, output_dir)
+    except:
+        pass
+    
+    return 0, []
+
+
+# ========== 批量处理函数 ==========
+
+def find_word_files(path: str, recursive: bool = True) -> List[str]:
+    """查找目录中的所有Word文档"""
+    path = Path(path)
+    files = []
+    
+    if path.is_file():
+        if path.suffix.lower() in ['.doc', '.docx']:
+            files.append(str(path))
+    elif path.is_dir():
+        pattern = '**/*' if recursive else '*'
+        for ext in ['.doc', '.docx']:
+            files.extend(str(f) for f in path.glob(f'{pattern}{ext}'))
+    
+    return sorted(files)
+
+
+def process_single_file(args: Tuple) -> dict:
+    """处理单个文件（用于多线程）"""
+    doc_path, output_base, flat = args
+    doc_name = Path(doc_path).stem
+    rel_path = Path(doc_path).parent
+    
+    if flat:
+        output_dir = output_base
+    else:
+        output_dir = str(Path(output_base) / doc_name)
+    
+    try:
+        count, paths = extract_word_images(doc_path, output_dir)
+        return {
+            'file': doc_path,
+            'success': True,
+            'count': count,
+            'paths': paths,
+            'error': None
+        }
+    except Exception as e:
+        return {
+            'file': doc_path,
+            'success': False,
+            'count': 0,
+            'paths': [],
+            'error': str(e)
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Word文档图片提取器（智能版）',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+示例:
+  python Word图片提取.py 报告.docx
+  python Word图片提取.py ./文档目录
+  python Word图片提取.py ./文档目录 -o ./输出 -w 8
+        """
+    )
+    parser.add_argument('path', help='Word文档路径或目录路径')
+    parser.add_argument('-o', '--output', default='./word图片', help='输出根目录（默认：./word图片）')
+    parser.add_argument('-w', '--workers', type=int, default=4, help='并行线程数（默认：4）')
+    parser.add_argument('--no-subdir', action='store_true', help='不递归子目录')
+    parser.add_argument('--flat', action='store_true', help='所有图片放在同一目录')
+    
+    args = parser.parse_args()
+    
+    # 查找Word文件
+    files = find_word_files(args.path, recursive=not args.no_subdir)
+    
+    if not files:
+        print(f"未找到Word文档: {args.path}")
+        sys.exit(1)
+    
+    print(f"找到 {len(files)} 个Word文档")
+    print(f"输出目录: {args.output}")
+    print(f"线程数: {args.workers}")
+    print()
+    
+    # 准备任务
+    tasks = [(f, args.output, args.flat) for f in files]
+    
+    # 多线程处理
+    total_images = 0
+    total_time = 0
+    success_count = 0
+    error_count = 0
+    
+    start_time = time.perf_counter()
+    
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        futures = {executor.submit(process_single_file, task): task[0] for task in tasks}
+        
+        for future in as_completed(futures):
+            result = future.result()
+            doc_path = result['file']
+            doc_name = Path(doc_path).name
+            
+            if result['success']:
+                print(f"✓ {doc_name:<40s} {result['count']:>4d} 张图片")
+                total_images += result['count']
+                success_count += 1
+            else:
+                print(f"✗ {doc_name:<40s} 错误: {result['error']}")
+                error_count += 1
+    
+    total_time = time.perf_counter() - start_time
+    
+    # 打印汇总
+    print()
+    print("=" * 60)
+    print(f"处理完成！")
+    print(f"  成功: {success_count} 个文档")
+    print(f"  失败: {error_count} 个文档")
+    print(f"  提取: {total_images} 张图片")
+    print(f"  耗时: {total_time:.2f} 秒")
+    if total_time > 0:
+        print(f"  速度: {total_images/total_time:.1f} 张/秒")
+    print("=" * 60)
+
+
+if __name__ == '__main__':
+    main()
