@@ -37,8 +37,15 @@
     └── 子目录/报告2/
         └── 报告2_img0000.png
 
+【防伪说明】
+    OLE2文档的二进制流中，PNG压缩数据可能恰好出现 'ff d8 ff'
+    字节序列，会被误判为JPEG起点，切出内部藏有完整PNG的假JPG。
+    本工具已原生屏蔽：先精确解析所有完整PNG并记录区间，扫描JPEG时
+    跳过PNG区间，再用PIL验证JPEG完整性，从根源上避免假图片。
+
 【依赖库】
-    - olefile: pip install olefile
+    - olefile: pip install olefile（必需）
+    - pillow:  pip install pillow（推荐，用于JPEG完整性验证；无PIL时自动降级为结构检查）
 
 ================================================================================
 """
@@ -46,6 +53,7 @@
 import os
 import sys
 import time
+import bisect
 import zipfile
 import olefile
 import struct
@@ -95,8 +103,43 @@ def find_jpeg_boundary(data: bytes, offset: int) -> Optional[int]:
     return None
 
 
+# PIL是否可用（用于JPEG完整性验证，可选依赖）
+_PIL_OK = False
+try:
+    from PIL import Image
+    import io as _io
+    _PIL_OK = True
+except ImportError:
+    pass
+
+
+def _is_valid_jpeg(blob: bytes) -> bool:
+    """验证JPEG是否完整可解码
+
+    优先用PIL真实解码；PIL不可用时退化为结构检查：
+    JPEG内部不应再包含PNG头或另一个JPEG起点（说明是截断/嵌套的伪数据）。
+    """
+    if _PIL_OK:
+        try:
+            img = Image.open(_io.BytesIO(blob))
+            img.load()
+            return True
+        except Exception:
+            return False
+    # 无PIL时结构兑底
+    if b'\x89PNG\r\n\x1a\n' in blob:
+        return False
+    return blob.find(b'\xff\xd8\xff', 3) == -1
+
+
 def extract_ole2(doc_path: str, output_dir: str) -> Tuple[int, List[str]]:
-    """从OLE2格式的.doc文件提取图片"""
+    """从OLE2格式的.doc文件提取图片（PNG/JPEG原生防伪）
+
+    防伪原理：PNG的zlib压缩数据中可能恰好出现 'ff d8 ff' 字节序列，
+    会被误判为JPEG起点，切出内部藏有完整PNG的假JPG。
+    本函数先精确解析所有完整PNG并记录区间，扫描JPEG时跳过这些区间，
+    从根源上屏蔽假数据；再用PIL验证JPEG完整性，双保险。
+    """
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     doc_name = Path(doc_path).stem
     
@@ -105,8 +148,9 @@ def extract_ole2(doc_path: str, output_dir: str) -> Tuple[int, List[str]]:
     ole.close()
     
     images = []
+    png_starts = []  # 用于二分查找的PNG起点列表
     
-    # 扫描PNG
+    # ===== 1. 精确扫描PNG（块结构解析，必然完整，同时记录区间） =====
     idx = 0
     while True:
         idx = data.find(b'\x89PNG\r\n\x1a\n', idx)
@@ -114,18 +158,27 @@ def extract_ole2(doc_path: str, output_dir: str) -> Tuple[int, List[str]]:
             break
         end = find_png_boundary(data, idx)
         if end:
+            png_starts.append(idx)
             images.append((idx, end, 'png'))
-        idx += 1
+            idx = end  # 跳到PNG尾部继续，避免重复扫描
+        else:
+            idx += 1  # 假PNG头，继续
     
-    # 扫描JPEG
+    # ===== 2. 扫描JPEG，跳过PNG区间（原生屏蔽假数据） =====
     idx = 0
     while True:
         idx = data.find(b'\xff\xd8\xff', idx)
         if idx == -1:
             break
-        end = find_jpeg_boundary(data, idx)
-        if end:
-            images.append((idx, end, 'jpg'))
+        # 二分查找：该位置是否落在某个PNG区间内（PNG压缩数据中的ffd8ff）
+        i = bisect.bisect_right(png_starts, idx) - 1
+        in_png = i >= 0 and idx < images[i][1]
+        if not in_png:
+            end = find_jpeg_boundary(data, idx)
+            if end:
+                blob = data[idx:end]
+                if _is_valid_jpeg(blob):  # PIL验证完整性（第二道防线）
+                    images.append((idx, end, 'jpg'))
         idx += 1
     
     images.sort()
