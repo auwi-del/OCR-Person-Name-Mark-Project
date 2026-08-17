@@ -347,6 +347,20 @@ def upsert_result(
     return result_id
 
 
+def checkpoint_wal(conn: sqlite3.Connection) -> None:
+    """将WAL日志合并回主库文件，避免残留 .db-wal / .db-shm 文件
+
+    WAL模式下数据先写入 -wal 文件，若进程异常退出（被kill/断电）
+    或只是close()未checkpoint，-wal 会残留。正常关闭时会自动合并，
+    但为保险起见，在批量写入结束后显式执行 checkpoint，确保
+    ocr_results.db 是完整自包含的单文件（便于拷贝/迁移/压缩）。
+    """
+    try:
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    except sqlite3.OperationalError:
+        pass  # 非WAL模式时忽略
+
+
 def upsert_results(
     conn: sqlite3.Connection,
     results: List[Dict[str, Any]],
@@ -378,6 +392,8 @@ def upsert_results(
             upsert_result(conn, result, task_id=task_id, source=source, rel_path=rel_path, calc_hash=calc_hash)
         
         conn.execute("COMMIT")
+        # 每次批量写入后把WAL合并回主库，防止 -wal/-shm 残留
+        checkpoint_wal(conn)
         return len(results)
     except Exception as e:
         conn.execute("ROLLBACK")
