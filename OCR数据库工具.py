@@ -371,12 +371,9 @@ def upsert_results(
     conn.execute("BEGIN")
     try:
         for result in results:
-            # 用 path 计算 rel_path（相对于 source）
-            path = result.get('path', '')
-            if source and path.startswith(source):
-                rel_path = os.path.relpath(path, source)
-            else:
-                rel_path = result.get('file', '')
+            # 统一规则：rel_path 用 basename（与 get_done_files/resume 保持一致）
+            # 注意：文件名冲突时后写入的会覆盖先写入的（本项目文件名全局唯一，无冲突）
+            rel_path = result.get('file', '') or os.path.basename(result.get('path', ''))
             
             upsert_result(conn, result, task_id=task_id, source=source, rel_path=rel_path, calc_hash=calc_hash)
         
@@ -664,6 +661,65 @@ def vacuum_copy(conn: sqlite3.Connection, dest_path: str) -> str:
     return dest_path
 
 
+def mark_fake_results(
+    conn: sqlite3.Connection,
+    source: str = '',
+    mark_text: str = 'FAKE_JPG_DUP_PNG'
+) -> int:
+    """标记误提取的假JPG记录（不删除，保留痕迹）
+
+    背景：提取工具把 PNG 压缩数据中的 'ff d8 ff' 误判为 JPEG 起点，
+    导致产生一批内部实为PNG的伪JPG文件，OCR时全部失败。
+    这些记录保留在库中，仅打上标记，便于追溯与日后清理。
+
+    参数:
+        conn:      数据库连接
+        source:    来源标识（空=所有来源）
+        mark_text: 标记文本，写入 error 字段
+    返回:
+        被标记的记录数
+    """
+    sql = """
+        UPDATE ocr_results
+        SET error = ?
+        WHERE success = 0
+          AND (error IS NULL OR error NOT LIKE '%' || ? || '%')
+    """
+    params = [mark_text]
+    if source:
+        sql += " AND source = ?"
+        params.append(source)
+    params.append(mark_text)
+
+    cur = conn.execute(sql, params)
+    conn.commit()
+    return cur.rowcount
+
+
+def delete_fake_results(
+    conn: sqlite3.Connection,
+    source: str = '',
+    mark_text: str = 'FAKE_JPG_DUP_PNG'
+) -> int:
+    """删除被标记为假JPG的记录（级联删除 ocr_texts）
+
+    参数:
+        conn:      数据库连接
+        source:    来源标识（空=所有来源）
+        mark_text: 标记文本
+    返回:
+        删除的记录数
+    """
+    sql = "DELETE FROM ocr_results WHERE error LIKE '%' || ? || '%'"
+    params = [mark_text]
+    if source:
+        sql += " AND source = ?"
+        params.append(source)
+    cur = conn.execute(sql, params)
+    conn.commit()
+    return cur.rowcount
+
+
 # ========== 命令行入口 ==========
 
 def _cmd_init(args):
@@ -765,6 +821,30 @@ def _cmd_vacuum(args):
     conn.close()
 
 
+def _cmd_mark_fake(args):
+    """命令行：标记误提取的假JPG记录"""
+    if not os.path.exists(args.db):
+        print(f"✗ 数据库不存在: {args.db}")
+        sys.exit(1)
+    conn = get_connection(args.db)
+    init_db(conn)
+    n = mark_fake_results(conn, source=args.source, mark_text=args.text)
+    print(f"✓ 已标记 {n} 条记录: {args.text}")
+    conn.close()
+
+
+def _cmd_delete_fake(args):
+    """命令行：删除被标记为假JPG的记录"""
+    if not os.path.exists(args.db):
+        print(f"✗ 数据库不存在: {args.db}")
+        sys.exit(1)
+    conn = get_connection(args.db)
+    init_db(conn)
+    n = delete_fake_results(conn, source=args.source, mark_text=args.text)
+    print(f"✓ 已删除 {n} 条记录")
+    conn.close()
+
+
 def _cmd_migrate(args):
     """命令行：迁移旧库到新库"""
     if not os.path.exists(args.old_db):
@@ -853,6 +933,18 @@ def main():
     p_vacuum.add_argument('db', help='源数据库路径')
     p_vacuum.add_argument('-o', '--output', required=True, help='目标路径')
 
+    # mark-fake: 标记误提取的假JPG记录
+    p_mark = subparsers.add_parser('mark-fake', help='标记误提取的假JPG记录')
+    p_mark.add_argument('db', help='数据库文件路径')
+    p_mark.add_argument('--source', default='', help='来源标识（默认全部）')
+    p_mark.add_argument('--text', default='FAKE_JPG_DUP_PNG', help='标记文本')
+
+    # delete-fake: 删除被标记的假JPG记录
+    p_delfake = subparsers.add_parser('delete-fake', help='删除被标记为假JPG的记录')
+    p_delfake.add_argument('db', help='数据库文件路径')
+    p_delfake.add_argument('--source', default='', help='来源标识（默认全部）')
+    p_delfake.add_argument('--text', default='FAKE_JPG_DUP_PNG', help='标记文本')
+
     # migrate
     p_migrate = subparsers.add_parser('migrate', help='迁移旧库到新库')
     p_migrate.add_argument('old_db', help='旧数据库路径')
@@ -871,6 +963,8 @@ def main():
         'search': _cmd_search,
         'export': _cmd_export,
         'vacuum': _cmd_vacuum,
+        'mark-fake': _cmd_mark_fake,
+        'delete-fake': _cmd_delete_fake,
         'migrate': _cmd_migrate,
     }
     handlers[args.command](args)

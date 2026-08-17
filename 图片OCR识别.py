@@ -249,12 +249,12 @@ def main():
         # 根据 --retry-failed 决定：只跳过成功的 / 跳过全部
         only_success = args.retry_failed
         done_files = get_done_files(conn, source=source, only_success=only_success)
-        # 用 (source, rel_path) 做去重：rel_path 是相对于 input_path 的路径
+        # 用 basename 去重（与 upsert_results 写入的 rel_path 规则一致）
         done_keys = done_files
         
         files = [
             f for f in files
-            if os.path.relpath(f, str(input_path)) not in done_keys
+            if os.path.basename(f) not in done_keys
         ]
         
         if args.retry_failed:
