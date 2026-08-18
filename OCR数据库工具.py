@@ -128,6 +128,7 @@ def init_db(conn: sqlite3.Connection) -> bool:
             model_version TEXT DEFAULT '',
             error         TEXT,
             processed_at  TEXT DEFAULT (datetime('now','localtime')),
+            image_id      INTEGER REFERENCES doc_images(id),
             UNIQUE(source, rel_path)
         )
     ''')
@@ -135,6 +136,7 @@ def init_db(conn: sqlite3.Connection) -> bool:
     conn.execute('CREATE INDEX IF NOT EXISTS idx_results_task ON ocr_results(task_id)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_results_source ON ocr_results(source)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_results_success ON ocr_results(success)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_results_image ON ocr_results(image_id)')
 
     # ===== 新增：图片资产管理表（v3） =====
     # documents: 每个被提取的Word文档一行（写回前靠 file_hash 校验文档未被改动）
@@ -155,6 +157,7 @@ def init_db(conn: sqlite3.Connection) -> bool:
 
     # doc_images: 每张被提取的图片一行（原生登记 UID/字节区间/内容hash/尺寸）
     # 唯一键 (doc_id, uid, data_start, data_end)：同一UID被多次引用的文档逐实例登记
+    # source_page: 图片在文档中的来源页码（通过COM自动化获取，NULL表示未知）
     conn.execute('''
         CREATE TABLE IF NOT EXISTS doc_images (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -172,6 +175,7 @@ def init_db(conn: sqlite3.Connection) -> bool:
             ref_count       INTEGER DEFAULT 1,
             extract_version TEXT DEFAULT '',
             status          TEXT DEFAULT 'active',
+            source_page     INTEGER DEFAULT NULL,
             extracted_at    TEXT DEFAULT (datetime('now','localtime')),
             FOREIGN KEY (doc_id) REFERENCES documents(id) ON DELETE CASCADE,
             UNIQUE(doc_id, uid, data_start, data_end)

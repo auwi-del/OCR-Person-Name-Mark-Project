@@ -49,7 +49,8 @@
     doc_images 表：每张被提取的图片一行
         id, doc_id(→documents), uid(文档内16字节UID hex), content_hash(图片字节MD5),
         rel_path(提取文件名,与ocr_results关联), ext, data_start, data_end, size_bytes,
-        width, height, seq_in_doc, ref_count, extract_version, status(active/replaced/removed), extracted_at
+        width, height, seq_in_doc, ref_count, extract_version, status(active/replaced/removed),
+        source_page(图片在文档中的来源页码,通过COM自动化获取,NULL表示未知), extracted_at
 
     唯一键说明：同一文档内 (uid, data_start, data_end) 唯一。
     部分老格式文档同一UID会被多次引用（同一张图在文档中重复出现），
@@ -456,6 +457,9 @@ def register_images(conn, doc_id: int, images: List[dict]) -> int:
     同一UID被多次引用的文档（word版_2等老格式），每个实例单独一行，
     以便分别写回。
 
+    每个图片字典可包含可选的 'source_page' 键，表示该图片在文档中的来源页码。
+    如果未提供，source_page 保持为 NULL（不影响已有数据）。
+
     返回:
         写入的行数
     """
@@ -463,11 +467,12 @@ def register_images(conn, doc_id: int, images: List[dict]) -> int:
     for info in images:
         # uid 可能为 None（ZIP格式无UID），用 content_hash 兜底保证唯一性
         uid_key = info.get('uid') or ('NOUID_' + info['content_hash'])
+        source_page = info.get('source_page')  # 可选，None 表示未知
         conn.execute('''
             INSERT INTO doc_images
             (doc_id, uid, content_hash, rel_path, ext, data_start, data_end,
-             size_bytes, width, height, seq_in_doc, ref_count, extract_version, status, extracted_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'active', datetime('now','localtime'))
+             size_bytes, width, height, seq_in_doc, ref_count, extract_version, status, source_page, extracted_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'active', ?, datetime('now','localtime'))
             ON CONFLICT(doc_id, uid, data_start, data_end) DO UPDATE SET
                 content_hash=excluded.content_hash,
                 rel_path=excluded.rel_path,
@@ -477,7 +482,8 @@ def register_images(conn, doc_id: int, images: List[dict]) -> int:
                 height=excluded.height,
                 seq_in_doc=excluded.seq_in_doc,
                 extract_version=excluded.extract_version,
-                status='active'
+                status='active',
+                source_page=excluded.source_page
         ''', (
             doc_id,
             info.get('uid'),
@@ -491,6 +497,7 @@ def register_images(conn, doc_id: int, images: List[dict]) -> int:
             info['height'],
             info['seq_in_doc'],
             EXTRACT_VERSION,
+            source_page,
         ))
         n += 1
     return n
